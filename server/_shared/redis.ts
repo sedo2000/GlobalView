@@ -1,5 +1,3 @@
-declare const process: { env: Record<string, string | undefined> };
-
 /**
  * Environment-based key prefix to avoid collisions when multiple deployments
  * share the same Upstash Redis instance (M-6 fix).
