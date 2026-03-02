@@ -4,6 +4,7 @@ import type {
   ServerContext,
   ListCyberThreatsRequest,
   ListCyberThreatsResponse,
+  CyberThreat,
 } from '../../../../src/generated/server/worldmonitor/cyber/v1/service_server';
 
 import { cachedFetchJson } from '../../../_shared/redis';
@@ -28,20 +29,32 @@ import {
   toProtoCyberThreat,
 } from './_shared';
 
-const REDIS_CACHE_KEY = 'cyber:threats:v1';
+const REDIS_CACHE_KEY = 'cyber:threats:v2';
 const REDIS_CACHE_TTL = 900; // 15 min — threat feeds update infrequently
+
+/** Parse a cursor string into a numeric offset, defaulting to 0. */
+function parseCursor(cursor: string | undefined): number {
+  if (!cursor) return 0;
+  const n = parseInt(cursor, 10);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
 
 export async function listCyberThreats(
   _ctx: ServerContext,
   req: ListCyberThreatsRequest,
 ): Promise<ListCyberThreatsResponse> {
+  const empty: ListCyberThreatsResponse = { threats: [], pagination: { nextCursor: '', totalCount: 0 } };
+
   try {
     const now = Date.now();
 
     const pageSize = clampInt(req.pageSize, DEFAULT_LIMIT, 1, MAX_LIMIT);
-    const cacheKey = `${REDIS_CACHE_KEY}:${pageSize}:${req.start || 0}:${req.type || ''}:${req.source || ''}:${req.minSeverity || ''}`;
+    const offset = parseCursor(req.cursor);
 
-    const result = await cachedFetchJson<ListCyberThreatsResponse>(cacheKey, REDIS_CACHE_TTL, async () => {
+    // Cache key excludes pageSize and cursor — cache holds the full filtered result set.
+    const cacheKey = `${REDIS_CACHE_KEY}:${req.start || 0}:${req.type || ''}:${req.source || ''}:${req.minSeverity || ''}`;
+
+    const cached = await cachedFetchJson<{ threats: CyberThreat[] }>(cacheKey, REDIS_CACHE_TTL, async () => {
       // Derive days from timeRange or use default
       let days = DEFAULT_DAYS;
       if (req.start) {
@@ -52,13 +65,13 @@ export async function listCyberThreats(
       }
       const cutoffMs = now - days * 24 * 60 * 60 * 1000;
 
-      // Fetch all sources in parallel
+      // Fetch all sources in parallel — use MAX_LIMIT so the cache covers all pages.
       const [feodo, urlhaus, c2intel, otx, abuseipdb] = await Promise.all([
-        fetchFeodoSource(pageSize, cutoffMs),
-        fetchUrlhausSource(pageSize, cutoffMs),
-        fetchC2IntelSource(pageSize),
-        fetchOtxSource(pageSize, days),
-        fetchAbuseIpDbSource(pageSize),
+        fetchFeodoSource(MAX_LIMIT, cutoffMs),
+        fetchUrlhausSource(MAX_LIMIT, cutoffMs),
+        fetchC2IntelSource(MAX_LIMIT),
+        fetchOtxSource(MAX_LIMIT, days),
+        fetchAbuseIpDbSource(MAX_LIMIT),
       ]);
 
       const anySucceeded = feodo.ok || urlhaus.ok || c2intel.ok || otx.ok || abuseipdb.ok;
@@ -79,7 +92,7 @@ export async function listCyberThreats(
       let results = hydrated
         .filter((t) => t.lat !== null && t.lon !== null && t.lat >= -90 && t.lat <= 90 && t.lon >= -180 && t.lon <= 180);
 
-      // Apply optional filters BEFORE sorting + slicing (C-2 fix)
+      // Apply optional filters BEFORE sorting (C-2 fix)
       if (req.type && req.type !== 'CYBER_THREAT_TYPE_UNSPECIFIED') {
         const filterType = req.type;
         results = results.filter((t) => THREAT_TYPE_MAP[t.type] === filterType);
@@ -93,22 +106,33 @@ export async function listCyberThreats(
         results = results.filter((t) => (SEVERITY_RANK[SEVERITY_MAP[t.severity] || ''] || 0) >= minRank);
       }
 
-      // Sort by severity then recency, then apply page size limit
-      results = results
-        .sort((a, b) => {
-          const bySeverity = (SEVERITY_RANK[SEVERITY_MAP[b.severity] || ''] || 0)
-            - (SEVERITY_RANK[SEVERITY_MAP[a.severity] || ''] || 0);
-          if (bySeverity !== 0) return bySeverity;
-          return (b.lastSeen || b.firstSeen) - (a.lastSeen || a.firstSeen);
-        })
-        .slice(0, pageSize);
+      // Sort by severity then recency — store the full sorted set (no slice).
+      results.sort((a, b) => {
+        const bySeverity = (SEVERITY_RANK[SEVERITY_MAP[b.severity] || ''] || 0)
+          - (SEVERITY_RANK[SEVERITY_MAP[a.severity] || ''] || 0);
+        if (bySeverity !== 0) return bySeverity;
+        return (b.lastSeen || b.firstSeen) - (a.lastSeen || a.firstSeen);
+      });
 
       const threats = results.map(toProtoCyberThreat);
-      return threats.length > 0 ? { threats, pagination: undefined } : null;
+      return threats.length > 0 ? { threats } : null;
     });
 
-    return result || { threats: [], pagination: undefined };
+    if (!cached) return empty;
+
+    // Apply cursor-based pagination over the cached full result set.
+    const allThreats = cached.threats;
+    const page = allThreats.slice(offset, offset + pageSize);
+    const hasMore = offset + pageSize < allThreats.length;
+
+    return {
+      threats: page,
+      pagination: {
+        totalCount: allThreats.length,
+        nextCursor: hasMore ? String(offset + pageSize) : '',
+      },
+    };
   } catch {
-    return { threats: [], pagination: undefined };
+    return empty;
   }
 }
